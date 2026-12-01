@@ -1,0 +1,757 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\emergencystretch=3em
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\lean}[1]{\texttt{#1}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\sq}[1]{\lVert #1\rVert^2}
+\newcommand{\bitlen}{\operatorname{bitLen}}
+\newcommand{\QB}{\operatorname{QB}}
+\newcommand{\cres}{\operatorname{cres}}
+
+\title{QWheel: A Machine-Checked Short-Vector March\\
+for Triangular Lattices and Module-LWE Readouts\\[4pt]
+\large White Paper}
+\author{Gregory Disney-Leugers\\Encryptid Systems}
+\date{1 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+QWheel is a Lean~4 development, without Mathlib, together with three Python
+programs. The Lean part proves that an enumeration over the integer ball of
+squared radius $s$, filtered by back-substitution on an upper-triangular basis,
+returns a shortest nonzero lattice vector, and that its charged cost is at most
+$2^{(\lfloor\log_2 N\rfloor+1)^{2k+6}}$ whenever $s\le(\lfloor\log_2
+N\rfloor+1)^k$. It embeds a Module-LWE sample $t=Bs+e-qk$ as the lattice vector
+$(-e,s,M)$, and proves that the march returns this vector, up to sign, under a
+gap hypothesis. The gap hypothesis is shown to be equivalent to a decidable
+certificate: an empty march on the $t$-free $q$-ary lattice, or a residue
+condition on the secret coordinates alone. Two small instances are evaluated in
+the kernel, one where the certificate holds and one where it fails and the
+readout returns a different vector. A separate file proves the structure of
+closed integer 1-cochains on the discrete torus $\Z/n\times\Z/m$. The Python
+programs reproduce the evaluated instances, solve six small coefficient
+lattices against an independent search, and count meet-in-the-middle list sizes
+for the published ML-KEM and ML-DSA parameter sets. Those counts, and the
+hypotheses of the readout theorems evaluated at ML-KEM sizes, show that the
+results do not give a subexponential attack on the standardized schemes.
+\lean{lake build} completes, and every Python program passes all its checks.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Summary}
+%======================================================================
+
+\paragraph{Proved in Lean.}
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \emph{Shortest vector by enumeration} (\lean{latticeSVP}). For an
+upper-triangular basis of $N\ge2$ rows and a budget $s$, if the march returns a
+vector $v$, then $v$ is a lattice vector of positive squared length at most $s$,
+and no positive lattice vector of squared length at most $s$ is shorter.
+\item \emph{Charged cost} (\lean{marchTime\_quasiPolyTime}). The cost function
+$\lean{marchTime}(N,s)$ is at most $2^{\bitlen(N)^{2k+6}}$ for
+$s\le\bitlen(N)^k$, where $\bitlen(N)=\lfloor\log_2N\rfloor+1$.
+\item \emph{Module-LWE readout} (\lean{moduleLWE\_readout},
+\lean{moduleLWE\_readout\_scaled}). Under a gap hypothesis the march on the
+embedding lattice returns $(-e,s,M)$ or its negative.
+\item \emph{The gap as a certificate} (\lean{hgap\_iff\_march},
+\lean{hgap\_iff\_residue}). The gap hypothesis holds exactly when a march on the
+$t$-free $q$-ary lattice returns nothing, and, for $q>0$, exactly when a residue
+inequality holds on every short secret-coordinate vector.
+\item \emph{Two evaluated instances} (\lean{inst11\_readout},
+\lean{readout\_scaled\_needs\_hgap}). For $q=11$ the certificate holds and the
+readout returns the planted vector. For $q=3$ the gap fails and the readout
+returns a different vector, so the hypothesis cannot be dropped.
+\item \emph{Sparse readout} (Section~\ref{sec:sparse}). For fixed rank and
+fixed $k$, a sample with $\sigma+(\sigma+1)^2\le\bitlen(D)^k$ and an empty gap
+certificate is read out within $2^{\bitlen(D)^{2k+6}}$, quasi-polynomial in $n$.
+\item \emph{Closed cochains on the torus} (\lean{two\_periods},
+\lean{torus\_h1}, \lean{periods\_realized}, \lean{closed\_agrees}).
+\end{enumerate}
+
+\paragraph{Computed in Python.} All three programs pass every check
+(Section~\ref{sec:repro}). Every number in Sections~\ref{sec:exec}
+and~\ref{sec:apply} is output of those programs or of the formulas stated in
+Section~\ref{sec:apply}.
+
+\paragraph{Scope.} No statement here gives a polynomial,
+quasi-polynomial, or subexponential algorithm for SVP on general lattices, for
+Module-LWE at standardized parameters, or for ML-KEM or ML-DSA. The cost bound
+is quasi-polynomial in $N$ only when the budget $s$ is polylogarithmic in $N$,
+and Section~\ref{sec:apply} shows that the readout's hypotheses are not met at
+ML-KEM sizes. Nothing in the development is a quantum algorithm.
+
+%======================================================================
+\section{Lattices as triangular rows}
+%======================================================================
+
+\begin{definition}[Rows and back-substitution]
+A \emph{row} is a pair $(d,\ell)$ with $d\in\Z$ and $\ell$ a list of integers.
+A list of rows $r_1,\dots,r_N$ is read bottom-first: the lower part $\ell_i$ of
+row $i$ holds the coefficients of the variables already solved beneath it. The
+relation $\lean{Sol}(\text{rows},v,y)$ holds when, for every $i$,
+\[
+  d_i\ne0 \quad\text{and}\quad v_i-\langle \ell_i,(y_{i+1},\dots,y_N)\rangle = d_i\,y_i .
+\]
+A vector $v\in\Z^N$ is in the lattice, $\lean{InLat}(\text{rows},v)$, when some
+$y$ satisfies $\lean{Sol}$. The function \lean{solve} computes $y$ from the
+bottom row upward and fails when a division is inexact.
+\end{definition}
+
+\lean{solve\_sol} and \lean{sol\_solve} prove that \lean{solve} returns $y$
+exactly when $\lean{Sol}(\text{rows},v,y)$ holds. \lean{residueSkipAll} proves
+that a suffix of $v$ that fails back-substitution has no extension of any height
+that succeeds; this is the pruning rule used by the Python march.
+
+%======================================================================
+\section{The march}
+%======================================================================
+
+\subsection{The ball and its count}
+
+$\lean{ballCount}(N,s)$ is the number of $v\in\Z^N$ with $\sq{v}\le s$, defined
+by recursion on the head coordinate, which ranges over $-\lfloor\sqrt s\rfloor,
+\dots,\lfloor\sqrt s\rfloor$. \lean{ballVecs} lists the same vectors
+(\lean{ballVecs\_card}), and \lean{mem\_ballVecs} proves that every such vector
+is listed. With $A=\max(1,\lfloor\sqrt s\rfloor)$, define
+\[
+  \QB(N,s)=1+\sum_{k=1}^{\min(s,N)}\binom{N}{k}(2A)^k .
+\]
+
+\begin{theorem}[\lean{ball\_le\_quasipolyBound}, \lean{quasipolyBound\_le}]
+$\lean{ballCount}(N,s)\le\QB(N,s)\le(s+1)\,N^s\,(2A)^s$ for $N>0$.
+\end{theorem}
+
+The count rests on two facts proved in \lean{coord\_in\_box} and
+\lean{support\_le\_length}: a vector of squared length at most $s$ has every
+coordinate in $[-\lfloor\sqrt s\rfloor,\lfloor\sqrt s\rfloor]$ and at most $s$
+nonzero coordinates.
+
+\subsection{Slots, the heap, and the shortest vector}
+
+$\lean{marchSlot}(\text{rows},s,k)$ scans the ball and returns the first
+listed vector of squared length exactly $k>0$ that passes \lean{solve}.
+$\lean{firstSome}$ reads the slots $k=0,1,\dots,s$ in order and returns the
+first positive vector found.
+
+\begin{theorem}[\lean{latticeSVP}]
+Let $N\ge2$, $s\le\bitlen(N)^k$, and let \emph{rows} have length $N$. If
+$\lean{firstSome}(\lean{marchSlot}(\text{rows},s),0,s+1)=v$, then $v$ is in the
+lattice, has length $N$, satisfies $0<\sq v\le s$, and $\sq v\le\sq w$ for every
+lattice vector $w$ with $0<\sq w\le s$. Moreover
+$\lean{marchTime}(N,s)\le2^{\bitlen(N)^{2k+6}}$.
+\end{theorem}
+
+\subsection{The cost bound}
+
+The cost function is
+\[
+  \lean{marchTime}(N,s)=(N+1)\cdot\QB(N,s)\cdot(N+1)^2(s+1),
+\]
+which charges one quadratic back-substitution and one key comparison to every
+short suffix of every length (\lean{searchCharge\_le\_marchTime}).
+
+\begin{theorem}[\lean{marchTime\_quasiPolyTime}]
+For every $k$, every $N\ge2$, and every $s\le\bitlen(N)^k$,
+\[
+  \lean{marchTime}(N,s)\le 2^{\bitlen(N)^{2k+6}} .
+\]
+\end{theorem}
+
+\begin{remark}[What the bound says]\label{rem:bound}
+The proof bounds $N^s\le2^{\bitlen(N)\,s}$ and $(2A)^s\le2^s(s+1)^s$ and folds
+the exponent into one power of $\bitlen(N)$. This is the familiar $N^{O(s)}$
+count of sparse integer vectors. It is quasi-polynomial in $N$ exactly in the
+regime $s=(\log N)^{O(1)}$, that is, when the lattice has a nonzero vector of
+polylogarithmic squared length. Outside that regime the bound grows
+exponentially. The contribution of this part is a complete machine-checked
+statement and proof, not a new complexity result.
+\end{remark}
+
+\begin{remark}[Cost model]
+Lean carries no cost semantics. \lean{marchTime} is a defined function; the
+link between it and the work done when \lean{firstSome} and \lean{marchSlot}
+are evaluated is the accounting in the definitions (one back-substitution per
+ball element per slot), not a theorem about running time.
+\end{remark}
+
+\begin{remark}[Two marches]
+The Lean march scans the ball. The Python march in \texttt{qwheel\_poc.py}
+extracts partial vectors from a multi-radix heap in order of squared length,
+drops a coordinate whose square already exceeds the incumbent (\lean{digitSkip}),
+stops at the first key above the incumbent (\lean{lengthBreak}), and drops a
+suffix that fails back-substitution (\lean{residueSkipAll}). The Lean file
+proves these three pruning rules sound, but does not formalize the heap march
+itself. \texttt{hgap\_app.py} follows the Lean march.
+\end{remark}
+
+%======================================================================
+\section{Module-LWE embedding}
+%======================================================================
+
+\subsection{The sample as a lattice vector}
+
+Let $B$ be a list of integer rows $b_j$ with $|b_j|=|s|$. A sample is balanced,
+$\lean{AllBal}(q,B,s,t,e,k)$, when for every $j$
+\[
+  \langle b_j,s\rangle-t_j=q\,k_j-e_j .
+\]
+The rows $\lean{mlweRowsM}(M,q,B,t,s)$ are
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item an \emph{error block}: one row per $b_j$ with diagonal $q$ and lower part
+$(0,\dots,0,\,b_j,\,-t_j)$;
+\item a \emph{secret block}: one row per secret coordinate with diagonal $1$
+and zero lower part;
+\item a \emph{homogenizing row} with diagonal $M$.
+\end{itemize}
+
+\begin{proposition}[\lean{sol\_mlweM}, \lean{mlwe\_sqSumM}]
+If $q\ne0$, $M\ne0$ and the sample is balanced, then $(-e,s,M)$ is a lattice
+vector with coefficient vector $(-k,s,1)$, and
+$\sq{(-e,s,M)}=\sq e+\sq s+M^2$.
+\end{proposition}
+
+The theorems hold for every integer matrix $B$. For the ring
+$R=\Z[x]/(x^n+1)$, \lean{negCoeff\_monomial} records that the secret monomial
+$x^{\mathrm{pos}}$ contributes a shifted coefficient of $a$, with a sign when the
+product wraps past $x^n+1$; this identifies the columns of negacyclic
+multiplication. No theorem uses ring structure beyond this.
+
+\begin{theorem}[\lean{moduleLWE\_svp}]
+With $D$ the number of rows, if $D\ge2$ and
+$\sq e+\sq s+1\le S\le\bitlen(D)^k$, the march on $\lean{mlweRows}$ with budget
+$S$ returns a lattice vector of positive squared length at most
+$\sq e+\sq s+1$, within the cost bound.
+\end{theorem}
+
+\subsection{The readout}
+
+Write $\sigma=\sq e+\sq s$.
+
+\begin{theorem}[\lean{moduleLWE\_readout}]
+Let $M>0$, $q\ne0$, the sample balanced, $D\ge2$,
+$\sigma+M^2\le S\le\bitlen(D)^k$, and
+\begin{align*}
+  &\textbf{(scale)}\quad \sigma+M^2<4M^2,\\
+  &\textbf{(gap)}\quad\ \text{every lattice vector $u$ ending in $0$ with }
+  \sq u>0\text{ has }\sq u>4\sigma+M^2 .
+\end{align*}
+If the march returns $v$, then $v=(-e,s,M)$ or $v=-(-e,s,M)$, within the cost
+bound.
+\end{theorem}
+
+The proof (\lean{moduleLWE\_unique}) splits on the last coefficient $c$ of $v$.
+If $c=0$ the gap is contradicted. If $|c|\ge2$ the last coordinate alone has
+squared length at least $4M^2$, contradicting the scale bound. If $c=\pm1$, the
+difference of $v$ (or $-v$) and the planted vector ends in $0$ and has squared
+length at most $4\sigma$ (\lean{aligned\_unique}), so the gap forces it to
+vanish.
+
+\begin{theorem}[\lean{scale\_closed}, \lean{moduleLWE\_readout\_scaled}]
+$M=\sigma+1$ satisfies $\sigma+M^2<4M^2$, so the readout holds at that scale
+with only the gap hypothesis remaining. \lean{moduleLWE\_readout\_one} is the
+case $M=1$, which needs $\sigma+1<4$.
+\end{theorem}
+
+%======================================================================
+\section{The gap hypothesis as a certificate}\label{sec:hgap}
+%======================================================================
+
+\subsection{Vectors ending in zero}
+
+\begin{theorem}[\lean{endsZero\_iff}, \lean{endsZero\_iff\_qRows}]
+A lattice vector of $\lean{mlweRowsM}(M,q,B,t,s)$ ends in $0$ exactly when it
+has the form $x\mathbin{+\!\!+}z\mathbin{+\!\!+}[0]$ with
+$x_j\equiv\langle b_j,z\rangle\pmod q$ for every $j$. Equivalently it is
+$w\mathbin{+\!\!+}[0]$ with $w$ in the $q$-ary lattice $\lean{qRows}(q,B,s)$.
+Neither $t$ nor $M$ appears on the right.
+\end{theorem}
+
+\begin{theorem}[\lean{hgap\_iff\_gapAbove}, \lean{hgap\_indep\_t}, \lean{hgap\_scale}]
+The gap hypothesis is the bound $\lambda_1(\lean{qRows}(q,B,s))^2>4\sigma+M^2$.
+It does not depend on $t$, and $M$ enters only through $4\sigma+M^2$.
+\end{theorem}
+
+\subsection{Two decidable forms}
+
+\begin{theorem}[\lean{gapAbove\_iff\_march}, \lean{hgap\_iff\_march}, \lean{hgap\_iff\_cert}]
+The gap hypothesis holds exactly when the march on $\lean{qRows}(q,B,s)$ with
+budget $R=4\sigma+M^2$ returns nothing. The Boolean \lean{hgapCert} evaluates
+this.
+\end{theorem}
+
+Let $\cres(q,a)$ be the distance from $a$ to the nearest multiple of $q$, and
+$\lean{resNorm}(q,B,z)=\sum_j\cres(q,\langle b_j,z\rangle)^2$.
+
+\begin{theorem}[\lean{gapAbove\_iff\_residue}, \lean{hgap\_iff\_residue}]
+For $q>0$ the gap hypothesis holds exactly when
+\begin{enumerate}[label=(\roman*),itemsep=1pt]
+\item $B\ne\emptyset$ implies $R<q^2$, and
+\item every $z\ne0$ with $|z|=|s|$ and $\sq z\le R$ satisfies
+$R<\sq z+\lean{resNorm}(q,B,z)$.
+\end{enumerate}
+\end{theorem}
+
+The residue form searches the ball in the secret coordinates only, of dimension
+$|s|$, rather than the $q$-ary ball of dimension $|B|+|s|$.
+\lean{residueGap\_of\_cert} turns a successful Boolean evaluation into the
+proposition.
+
+\begin{theorem}[\lean{moduleLWE\_readout\_scaled\_cert},
+\lean{moduleLWE\_readout\_scaled\_residue}]
+The scaled readout holds with the gap hypothesis replaced by the empty march,
+or by the residue condition.
+\end{theorem}
+
+\begin{proposition}[\lean{hgap\_scaled\_needs\_q}]
+At the scale $M=\sigma+1$ with at least one error row, the gap forces
+$\sigma+1<q$.
+\end{proposition}
+
+\subsection{Kernel evaluation}
+
+\lean{ballVecs} is defined by well-founded recursion, which the kernel does not
+unfold. \lean{ballVecsS} is the same enumeration by structural recursion, and
+\lean{ballVecsS\_eq} proves the two lists equal, so certificates evaluated
+through \lean{ballVecsS} with \lean{decide +kernel} are evaluations of the
+march itself.
+
+\subsection{The two instances}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcccl@{}}
+\toprule
+Sample & $R$ & Certificate & Returned & Theorem \\
+\midrule
+$q=11$, $B=[[3]]$, $s=[1]$, $e=[0]$, $t=[3]$ & 8 & empty & $(0,1,2)$ &
+\lean{inst11\_readout}\\
+$q=3$, $B=[[1]]$, $s=[1]$, $e=[0]$, $t=[1]$ & 8 & $(1,1)$ & $(1,1,0)$ &
+\lean{readout\_scaled\_needs\_hgap}\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For $q=11$, $\sigma=1$, $M=2$, $S=5$; the march returns $(-e,s,M)=(0,1,2)$, and
+the gap is closed both by the march certificate (\lean{inst11\_hgap}) and by
+the residue certificate (\lean{inst11\_hgap\_residue}). For $q=3$ every other
+hypothesis of \lean{moduleLWE\_readout\_scaled} holds, the gap is false at
+every positive scale (\lean{hgap\_false\_inst3}), and the march returns
+$(1,1,0)$, which is neither the planted vector nor its negative. The gap
+hypothesis therefore cannot be removed from the readout.
+
+%======================================================================
+\section{Closed 1-cochains on the discrete torus}
+%======================================================================
+
+\texttt{Entropy.lean} works on $\Z/n\times\Z/m$ with the forward-difference
+coboundary $(\partial_af)(x)=f(x+e_a)-f(x)$, following Theorem~2.4 of the
+author's \emph{Multi-Radix Geometry} manuscript (\texttt{MultiRadix\_Final\_20261107}).
+A 1-cochain is a pair $(a,b)$ of horizontal and vertical edge values; it is
+closed when every face has curl zero.
+
+\begin{theorem}
+Let $n,m>0$ and let $\omega$ be a closed 1-cochain.
+\begin{enumerate}[label=(\alph*),itemsep=1pt]
+\item \lean{cobound\_closed}: every coboundary is closed.
+\item \lean{two\_periods}: the horizontal loop sum is the same on every row,
+and the vertical loop sum is the same on every column.
+\item \lean{torus\_h1}: $\omega$ agrees on the grid with a coboundary exactly
+when both periods vanish.
+\item \lean{periods\_realized}: every pair of integer periods occurs.
+\item \lean{toCochain\_closed}, \lean{closed\_agrees}: closed cochains are
+parametrized by $n$ values of $a(\cdot,0)$, $n(m-1)$ values of $b$ off the
+seam, and one period, $n\cdot m+1$ integers in all (\lean{param\_eq\_dof}).
+\item \lean{dof\_lt\_edges}, \lean{saved\_count}: for $n,m\ge2$ this is
+strictly fewer than the $2nm$ edges, with $nm-1$ saved.
+\end{enumerate}
+\end{theorem}
+
+\begin{theorem}[\lean{torus\_march}]
+For $n,m\ge2$ and $s\le\bitlen(nm+1)^k$, the march on dimension $nm+1$
+satisfies $\lean{marchTime}(nm+1,s)\le2^{\bitlen(nm+1)^{2k+6}}$.
+\end{theorem}
+
+The practical point is the size of the search: a secret that is a closed
+cochain can be searched in its $nm+1$ parameters instead of its $2nm$ edges.
+Section~\ref{sec:exec} gives the ball sizes.
+
+%======================================================================
+\section{Executable checks}\label{sec:exec}
+%======================================================================
+
+\subsection{Six coefficient lattices (\texttt{qwheel\_poc.py})}
+
+Each lattice is generated as a $\Z$-span of module generators, put in upper
+Hermite form, and solved by the heap march. The result is compared with an
+independent enumeration whose membership test uses an exact rational inverse
+rather than back-substitution. All six agreed.
+
+\begin{center}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Lattice & $s$ & $N$ & Heap ops & Digit skips & Residue skips & $\QB(N,s)$\\
+\midrule
+$\Z[i]$ ideal $(2+i)$ & 5 & 2 & 11 & 4 & 16 & 25\\
+$n=4$ principal $(1+x)$ & 2 & 4 & 57 & 32 & 8 & 33\\
+$n=4$ ideal $(17,x-2)$ & 5 & 4 & 93 & 200 & 128 & 625\\
+$n=8$ principal $(1+x^3)$ & 2 & 8 & 401 & 448 & 16 & 129\\
+$n=4$ rank-2 module & 6 & 8 & 2625 & 7120 & 3336 & 194017\\
+$n=2$ rank-2 module & 1 & 4 & 25 & 24 & 0 & 9\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The same program checks ring identities (the even/odd split is orthogonal; the
+canonical-embedding squared length is $n$ times the coefficient squared
+length; the relative norm lies in the index-2 subring), that the multi-radix
+heap returns keys in order and its Dijkstra matches a binary-heap Dijkstra on a
+40-vertex graph, and that the degree-4 ideal is closed under multiplication by
+$x$. It also prints $\QB(N,s)$ for four families it does not run, for example
+at most $2^{39.4}$ candidates for $N=512$, $s=4$. These are counts of the ball,
+which are small only because $s$ is small; they say nothing about the
+shortest-vector length of any particular lattice at those sizes.
+
+\subsection{Complexity context and related work}
+
+\texttt{qwheel\_poc.py} prints, as an input used as published, the main theorem
+of \emph{VP $\ne$ VNP over every field}~\cite{vpvnp}: there is an absolute
+constant $c>0$ such that, over every field and for all large $m$, every
+arithmetic circuit for the Hamiltonian-cycle polynomial $\mathrm{HC}_m$, and for
+the permanent $\mathrm{PERM}_m$ outside characteristic two, has more than
+$m^{c(\log m)^{1/3}}$ gates; the same holds for approximating circuits, so
+$\mathrm{VNP}\not\subseteq\overline{\mathrm{VP}}$ over every field. That result
+is formalized in Lean~4.33.1 with Mathlib, with no axioms beyond
+\lean{propext}, \lean{Classical.choice} and \lean{Quot.sound}. It is an
+algebraic-circuit statement and does not settle P versus NP. The norm from a
+cyclotomic field is a determinant and so has polynomial-size circuits. The
+QWheel theorems are proved independently of~\cite{vpvnp}; in this paper it
+supplies the algebraic-complexity setting in which the march is the remaining
+combinatorial work.
+
+QWheel is a classical counterpart to the quantum algorithms of
+\emph{Galactic quasi-polynomial quantum algorithms for integral and module
+lattices}~\cite{galactic}, which works over the same rings
+$\Z[x]/(x^n+1)$, $n$ a power of two. That paper gives a quantum program that
+solves search Module-LWE in time $2^{c\,k^8(\log_2 n)^2}$ for every fixed rank
+$k$, all large $n$, moduli $q$ between $11\,k\,\eta^2 n$ and $2^n$ (with
+$\eta$ the noise bound), and all but a $2^{-n/(240k)}$ fraction of square
+matrices, and it approximates SVP, SIVP and CVP within a factor linear in the
+dimension for modules of polylogarithmic rank. Its results are formalized in
+Lean with Mathlib from \lean{propext}, \lean{Classical.choice} and
+\lean{Quot.sound}, and its algorithms are stated to be galactic and not
+practical for the ML-KEM and ML-DSA parameter sets. The classical side here
+is different in kind: QWheel's readout is quasi-polynomial when the planted
+vector has polylogarithmic squared length and the $t$-free gap holds, and
+Section~\ref{sec:hgap} gives that gap as an exact, decidable condition. Neither
+work is an attack on the standardized parameter sets.
+
+\subsection{Certificate, readout, and torus (\texttt{hgap\_app.py})}
+
+The program reproduces both instances of Section~5.4: for $q=11$ the
+certificate is empty, the residue test visits 5 secret vectors against 25 in
+the $q$-ary ball, and the readout is $(0,1,2)$; for $q=3$ the certificate
+finds $(1,1)$ and the readout is $(1,1,0)$.
+
+For the torus it plants the closed parameters $(1,0,0,0,0)$ on
+$\Z/2\times\Z/2$, expands them to eight edges (squared length 2), checks that
+every face curls to zero, and runs a toy sample with a diagonal $B$ of column
+value 3 and $q=11$. The certificate is empty after visiting the whole closed
+ball, and the readout returns the planted vector.
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Grid & Squared length & Closed ball & Edge ball & Ratio\\
+\midrule
+$\Z/2\times\Z/2$ & 8 & 1093 & 21697 & 19.9\\
+$\Z/2\times\Z/2$ & 2 & 51 & 129 & 2.5\\
+$\Z/3\times\Z/3$ & 2 & 201 & 649 & 3.2\\
+$\Z/4\times\Z/4$ & 2 & 579 & 2049 & 3.5\\
+$\Z/8\times\Z/8$ & 2 & 8451 & 32769 & 3.9\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Meet-in-the-middle (\texttt{mlwe\_march.py})}
+
+The program splits the secret coefficients in half, matches a projection of
+$As$, and accepts a candidate only when every error coefficient lies in
+$[-\eta_e,\eta_e]$. Secrets and errors are drawn uniformly from
+$[-\eta,\eta]$. Twelve planted samples (four shapes, three seeds) were all
+recovered exactly; no other secret met the error bound. On shapes with at most
+eight secret coefficients a brute-force search also found a solution.
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Shape & Last left list & Projection $\lambda$\\
+\midrule
+$n=4$, $k=(2,2)$, $q=97$, $\eta=(1,1)$ & 729 & 2\\
+$n=8$, $k=(2,2)$, $q=257$, $\eta=(1,1)$ & 59049 & 2\\
+$n=4$, $k=(1,1)$, $q=97$, $\eta=(1,1)$ & 27 & 1\\
+$n=4$, $k=(2,2)$, $q=97$, $\eta=(2,1)$ & 5625 & 2\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The projection width is capped at 3 in the runs; a short projection only adds
+candidates that the full error check rejects.
+
+%======================================================================
+\section{Applicability to standardized parameters}\label{sec:apply}
+%======================================================================
+
+\subsection{Meet-in-the-middle list sizes}
+
+Parameters are those of ML-KEM~\cite{fips203} and ML-DSA~\cite{fips204}. With $N$ secret coefficients, half-width $h=N/2$, and $\lambda$ the least
+integer with $q^\lambda\ge(2\eta_e+1)^\lambda(2\eta_s+1)^h$, the left list has
+$(2\eta_s+1)^h(2\eta_e+1)^\lambda$ entries. The exponent $c$ is defined by
+$\log_2(\text{list})=(\log_2N)^c$.
+
+\begin{center}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Set & $N$ & $\eta$ & $q$ & Brute force & MitM list & $\lambda$ & $c$\\
+\midrule
+ML-KEM-512 & 512 & 3 & 3329 & $2^{1437}$ & $2^{897}$ & 77 & 3.09\\
+ML-KEM-768 & 768 & 2 & 3329 & $2^{1783}$ & $2^{1115}$ & 96 & 3.10\\
+ML-KEM-1024 & 1024 & 2 & 3329 & $2^{2378}$ & $2^{1484}$ & 127 & 3.17\\
+ML-DSA-44 & 1024 & 2 & 8380417 & $2^{2378}$ & $2^{1323}$ & 58 & 3.12\\
+ML-DSA-65 & 1280 & 4 & 8380417 & $2^{4058}$ & $2^{2355}$ & 103 & 3.33\\
+ML-DSA-87 & 1792 & 2 & 8380417 & $2^{4161}$ & $2^{2315}$ & 101 & 3.25\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Holding the ML-KEM-512 shape (rank 2, $\eta=3$, $q=3329$) and doubling the
+degree from $n=32$ to $n=65536$, the list size per coefficient settles at about
+$1.751$ bits and $c$ rises from $2.64$ to $4.36$. For ML-KEM-512's alphabet,
+\lean{kem512\_scale\_lo} and \lean{kem512\_scale\_hi} place the limiting density
+$\log_27\cdot\log_23329/\bigl(2(\log_23329-\log_25)\bigr)$ in
+$[1.75115,1.75125)$. A constant number of bits per coefficient is exponential
+growth; a rising $c$ is the signature of a family that no fixed quasi-polynomial
+degree covers.
+
+These are list sizes for a uniform-cube secret model. They are not security
+estimates: the relevant baseline for these schemes is lattice reduction, which
+this development does not model.
+
+\subsection{The readout's hypotheses at ML-KEM sizes}
+
+The following uses the expected squared norms of the centered-binomial
+distributions in ML-KEM ($\mathbb{E}\,x^2=\eta/2$), so
+$\sigma=\tfrac{N\eta_1}{2}+\tfrac{N\eta_2}{2}$, with $M=\sigma+1$,
+$S=\sigma+M^2$, $R=4\sigma+M^2$, $D=2N+1$ rows, and $k$ the least integer with
+$S\le\bitlen(D)^k$. The last column is the Gaussian-heuristic value
+$\lambda_1^2\approx\frac{2N}{2\pi e}\,q$ for the $q$-ary lattice
+$\lean{qRows}$ of dimension $2N$ and determinant $q^N$.
+
+\begin{center}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Set & $\sigma$ & $S$ & $R$ & $k$ & Cost bound & Heuristic $\lambda_1^2$\\
+\midrule
+ML-KEM-512 & 1280 & 1\,642\,241 & 1\,646\,081 & 6 & $2^{11^{18}}\approx2^{5.6\times10^{18}}$ & $\approx 2.0\times10^5$\\
+ML-KEM-768 & 1536 & 2\,363\,905 & 2\,368\,513 & 7 & $2^{11^{20}}\approx2^{6.7\times10^{20}}$ & $\approx 3.0\times10^5$\\
+ML-KEM-1024 & 2048 & 4\,200\,449 & 4\,206\,593 & 7 & $2^{12^{20}}\approx2^{3.8\times10^{21}}$ & $\approx 4.0\times10^5$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Three conclusions follow:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item The necessary conditions $\sigma+1<q$ and $R<q^2$ hold, so they do not by
+themselves rule the readout out.
+\item The gap hypothesis needs $\lambda_1(\lean{qRows})^2>R$. The heuristic
+$\lambda_1^2$ is roughly an order of magnitude below $R$, so the gap is expected
+to fail: the $q$-ary lattice contains vectors ending in $0$ that are much
+shorter than the scaled planted vector, and the march would return one of
+those. The unscaled route $M=1$ avoids this only when $\sigma\le2$.
+\item Even where the hypotheses held, the proved cost bound is
+$2^{\bitlen(D)^{2k+6}}$ with $k=6$ or $7$, far beyond any meaningful
+computation, because $S$ grows with $\sigma^2$ rather than polylogarithmically
+in $D$ (Remark~\ref{rem:bound}).
+\end{enumerate}
+
+The readout theorems are therefore correct statements about lattices with a
+short planted vector and a large $q$-ary gap. ML-KEM parameters are not in that
+regime, and the results have no consequence for the security of ML-KEM or
+ML-DSA.
+
+
+%======================================================================
+\section{Sparse readout, next to \lean{ModuleLWETheorem}}\label{sec:sparse}
+%======================================================================
+
+\subsection{The statement}
+
+Fix the rank $r$ and an exponent $k$. The embedding has $D=2rn+1$ rows; write
+$L=\bitlen(D)=\lfloor\log_2D\rfloor+1$. Combining
+\lean{moduleLWE\_readout\_scaled\_cert} with \lean{marchTime\_quasiPolyTime}
+gives the following.
+
+\begin{theorem}[Sparse readout]\label{thm:sparse}
+Let $\sigma=\sq e+\sq s$ and $S=\sigma+(\sigma+1)^2$. If $S\le L^k$ and the
+march on the $t$-free $q$-ary rows with budget $4\sigma+(\sigma+1)^2$ returns
+nothing, then the march on the full rows with budget $S$ returns
+$(-e,s,\sigma+1)$ or its negative, and its charged cost is at most
+$2^{L^{2k+6}}$.
+\end{theorem}
+
+For fixed $r$ and $k$ the exponent $L^{2k+6}$ is $(\log n)^{2k+6}$ up to
+constants, so the readout is quasi-polynomial in $n$, uniformly over the
+matrix. The hypothesis $S\le L^k$ means $\sigma\lesssim L^{k/2}$: the secret
+and error together have polylogarithmically many nonzero coefficients. The
+condition is on $S$, not on $\sigma$; if one assumes only $\sigma\le L^k$,
+then $S\le L^{2k+1}$ (for $L\ge4$) and the exponent becomes $L^{4k+8}$, which
+is still quasi-polynomial.
+
+\begin{remark}
+The gap is a per-instance hypothesis, checked by the certificate of
+Section~\ref{sec:hgap}; no theorem here states that it holds for most matrices.
+Remark~\ref{rem:bound} applies: for samples with polylogarithmic support the
+cost is the $N^{O(s)}$ count of sparse vectors.
+\end{remark}
+
+\subsection{The evaluated exponents}
+
+\texttt{classical\_module\_lwe.py} evaluates $L^{2k+6}$ for every rank from 1
+to 8, every degree $2^5,\dots,2^{16}$ and $2^{29}$, and $k=1,2,3$: 312 rows.
+On each pair $(r,k)$ the exponent strictly increases with $n$. At rank 2:
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+$n$ & $D$ & $L$ & $k$ & $L^k$ & Max $\sigma$, $S\le L^k$ & $L^{2k+6}$\\
+\midrule
+32 & 129 & 8 & 1 & 8 & 1 & 16\,777\,216\\
+32 & 129 & 8 & 3 & 512 & 21 & $6.87\times10^{10}$\\
+256 & 1025 & 11 & 1 & 11 & 2 & 214\,358\,881\\
+256 & 1025 & 11 & 3 & 1331 & 35 & $3.14\times10^{12}$\\
+65536 & 262145 & 19 & 3 & 6859 & 81 & $2.21\times10^{15}$\\
+$2^{29}$ & 2\,147\,483\,649 & 32 & 1 & 32 & 4 & $1.10\times10^{12}$\\
+$2^{29}$ & 2\,147\,483\,649 & 32 & 3 & 32768 & 179 & $1.15\times10^{18}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The cost is 2 raised to the last column.
+
+\subsection{The dense family}
+
+\lean{ModuleLWETheorem}~\cite{galactic} returns $s$ for every $s$ and $e$
+with coefficients in $[-\eta,\eta]$, dense ones included. On that family
+$\sigma=2rn\eta^2$ grows linearly in $n$, so the least $k$ with $L^k\ge S$
+grows like $\log n/\log\log n$. Any admissible $k$ has $L^k\ge\sigma$, hence
+\[
+  L^{2k+6}=L^{2k}\cdot L^6\ \ge\ \sigma^2L^6 ,
+\]
+which is of order $n^2$ times a polylogarithmic factor; the packaged bound
+then exceeds brute force over the coefficient box. At $r=2$, $n=256$, $\eta=3$:
+$\sigma=9216$, $S=84\,962\,305$, $L=11$, the least $k$ is $8$, and the packaged
+exponent is $11^{22}=81\,402\,749\,386\,839\,761\,113\,321$. For comparison,
+the exponent of \lean{ModuleLWETheorem} is $c\,r^8(\log_2n)^2$, which is
+$16\,384$ at $r=2$, $n=256$ and $c=1$; the constant $c$ is not specified.
+
+The Galactic paper covers dense secrets with no gap condition; QWheel's
+quasi-polynomial readout covers sparse secrets under the decidable gap.
+Neither claims a break of the standardized parameter sets.
+
+%======================================================================
+\section{Build and run record}\label{sec:repro}
+%======================================================================
+
+\paragraph{Lean.} Recorded 1 December 2026 with Lean~4.36.0 on 64-bit
+Windows: \lean{lake build} completes successfully. The sources import nothing
+beyond core Lean and contain no \lean{sorry}. The theorems printed in
+\texttt{HGap.lean} depend only on \lean{propext}, \lean{Classical.choice} and
+\lean{Quot.sound}; \lean{hgapCert\_false\_inst3} depends only on \lean{propext}
+and \lean{Quot.sound}. The instance evaluations are kernel reductions
+(\lean{decide +kernel}). The numerical constants \lean{bound\_N*\_s*} in
+\texttt{March.lean} and \lean{kem512\_*} in \texttt{MLWE.lean} are closed with
+\lean{native\_decide} (axiom \lean{Lean.ofReduceBool}); the main theorems do
+not depend on them.
+
+\paragraph{Python.} Recorded 1 December 2026 with Python~3.12.10 on 64-bit
+Windows, and again with Python~3.13.18 on Linux. Each program printed its pass
+line and exited~0:
+\begin{verbatim}
+lake build                # completed successfully
+python qwheel_poc.py      # All checks passed.
+python hgap_app.py        # all checks passed   (1.88 s, Windows)
+python mlwe_march.py      # Every trial opened.
+python classical_module_lwe.py   # rows 312, exit 0
+\end{verbatim}
+
+\paragraph{Artifacts.}
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+File & Contents\\
+\midrule
+\texttt{March.lean} & Rows, back-substitution, ball, \lean{latticeSVP},
+\lean{marchTime\_quasiPolyTime}\\
+\texttt{MLWE.lean} & Module-LWE embedding, readouts, ML-KEM-512 density\\
+\texttt{HGap.lean} & Gap as certificate, residue form, evaluated instances\\
+\texttt{Entropy.lean} & Closed 1-cochains on $\Z/n\times\Z/m$,
+\lean{torus\_march}\\
+\texttt{qwheel\_poc.py} & Heap march, six lattices, ring and heap checks\\
+\texttt{hgap\_app.py} & Certificate, readout, torus balls\\
+\texttt{mlwe\_march.py} & Meet-in-the-middle, planted secrets, list sizes\\
+\texttt{classical\_module\_lwe.py} & Sparse-readout exponents, 312 rows\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Conclusion}
+
+As a classical counterpart to the quantum Module-LWE algorithms
+of~\cite{galactic}, QWheel gives a complete, Mathlib-free formal account of short-vector
+enumeration on triangular bases, of the Module-LWE embedding and its readout,
+and of the exact condition, decidable and $t$-free, under which the readout
+names the planted secret. The negative instance shows the condition is needed.
+The counting and the parameter evaluation show where the results stop: the
+cost bound is quasi-polynomial only for polylogarithmic budgets, and the
+standardized ML-KEM and ML-DSA parameters lie outside the regime the readout
+covers. Natural next steps are a cost semantics for the march, a formalization
+of the heap march with its pruning, and certificates for larger instances
+through the secret-only residue form.
+
+\begin{thebibliography}{9}
+\bibitem{vpvnp} Claude (Anthropic), \emph{VP $\ne$ VNP over every field},
+2026. Lean development:
+\url{https://github.com/anthropics/formal-math/tree/main/vp-vnp}.
+\bibitem{galactic} Anthropic, \emph{Galactic quasi-polynomial quantum
+algorithms for integral and module lattices}, November 2026. Lean development:
+\url{https://github.com/anthropics/formal-math/tree/main/lattices}.
+\bibitem{fips203} NIST, \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation
+Mechanism Standard}, 2024.
+\bibitem{fips204} NIST, \emph{FIPS 204: Module-Lattice-Based Digital Signature
+Standard}, 2024.
+\end{thebibliography}
+
+\end{document}
