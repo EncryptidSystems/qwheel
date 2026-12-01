@@ -62,26 +62,6 @@ python mlwe_march.py
 python classical_module_lwe.py
 ```
 
-`lake build` completes with no Mathlib download. Each Python program prints its pass line and exits 0. `classical_module_lwe.py` prints 312 rows, one exponent `L^(2k+6)` for each rank from 1 to 8, each degree `2^5` through `2^16` and `2^29`, and `k = 1, 2, 3`, under the hypothesis `s ≤ L^k`.
-
-**What a reader has to trust:** the statements and the definitions in `March.lean`, `MLWE.lean`, `HGap.lean`, and `Entropy.lean`, and, for the tables, the four Python programs. That those statements say what the white paper says is for the reader to judge.
-
-**Security.** The first build downloads the Lean toolchain if it is not already installed. Compiling Lean runs its tactics with the rights of your user. The project has no package dependencies.
-
-## How the files are laid out
-
-| Path | What it holds |
-| --- | --- |
-| `papers/` | the white paper, PDF and TeX |
-| `March.lean` | rows, back-substitution, the ball, `latticeSVP`, `marchTime_quasiPolyTime` |
-| `MLWE.lean` | the Module-LWE embedding, the scaled readout, the ML-KEM-512 list density |
-| `HGap.lean` | the gap as a certificate, the residue form, the two evaluated instances |
-| `Entropy.lean` | closed 1-cochains on `Z/n × Z/m` |
-| `qwheel_poc.py` | the heap march, six solved coefficient lattices |
-| `hgap_app.py` | the certificate, the readout, the torus balls |
-| `mlwe_march.py` | meet-in-the-middle list sizes and twelve planted secrets |
-| `classical_module_lwe.py` | the sparse-readout exponents |
-
 ## License
 
 MIT. See [LICENSE](LICENSE).
